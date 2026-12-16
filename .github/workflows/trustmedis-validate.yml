@@ -1,0 +1,43 @@
+name: Trustmedis Hermes validation
+on:
+  push:
+    branches: [production, "trustmedis/**"]
+  pull_request:
+    branches: [production]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  gateway:
+    if: github.repository == 'trustmedis/hermes-agent'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39
+      - run: uv sync --locked --no-default-groups --group dev --extra google-chat --python 3.14
+      - run: uv run --no-sync ruff check gateway/run.py plugins/platforms/google_chat/adapter.py tests/gateway/test_google_chat.py
+      - run: uv run --no-sync pytest -q tests/gateway/test_google_chat*.py
+  container:
+    if: github.repository == 'trustmedis/hermes-agent'
+    needs: gateway
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-24.04, arch: amd64}
+          - {runner: ubuntu-24.04-arm, arch: arm64}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build stock Dockerfile
+        run: docker build --platform "linux/${{ matrix.arch }}" -t hermes-validation "${GITHUB_WORKSPACE}"
+      - name: Check image architecture and CLI
+        run: |
+          test "$(docker image inspect --format '{{.Architecture}}' hermes-validation)" = "${{ matrix.arch }}"
+          docker run --rm --network=none hermes-validation --version

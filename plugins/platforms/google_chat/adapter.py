@@ -434,6 +434,7 @@ class GoogleChatAdapter(BasePlatformAdapter):
         self._dedup = MessageDeduplicator()
         self._shutting_down = False
         self._typing_messages: dict[str, str] = {}
+        self._typing_card_threads: dict[str, Optional[str]] = {}
         self._clarify_state, self._rate_limit_hits = {}, {}
         # Last inbound thread per space: DMs get a NEW thread per top-level message but users
         # see one conversation, so thread_id leaves the source (stable session key) and is cached here.
@@ -956,11 +957,11 @@ class GoogleChatAdapter(BasePlatformAdapter):
         sender = msg.get("sender") or {}
         sender_name = sender.get("name") or ""
         sender_email = sender.get("email") or ""
-        # Cache the asker's email per space so _send_file picks the right per-user
-        # OAuth token (lower-cased to match the sanitized token-file lookup).
-        if sender_email and space_name:
-            self._last_sender_by_chat[space_name] = sender_email.strip().lower()
         chat_type = "dm" if space_type in {"DIRECT_MESSAGE", "DM"} else "group"
+        # Legacy lookup is safe only for a direct-message space. Group attachments
+        # must use the sender bound to the gateway turn.
+        if chat_type == "dm" and sender_email and space_name:
+            self._last_sender_by_chat[space_name] = sender_email.strip().lower()
         text = (msg.get("argumentText") or msg.get("text") or "").strip()
         # Slash command: emit MessageType.COMMAND with normalized text.
         slash = msg.get("slashCommand") or {}
@@ -984,8 +985,9 @@ class GoogleChatAdapter(BasePlatformAdapter):
                 self._last_inbound_thread.pop(space_name, None)
         else:
             session_thread_id = thread_name
-            if thread_name and space_name:
-                self._last_inbound_thread[space_name] = thread_name
+            # Group replies receive their thread through source metadata. Do
+            # not write the shared fallback cache here: simultaneous mentions
+            # in different threads would let one reply take the other's slot.
 
         media_urls: list[str] = []
         media_types: list[str] = []
@@ -1092,6 +1094,8 @@ class GoogleChatAdapter(BasePlatformAdapter):
         patched in place (delete would leave a "Message deleted" tombstone) with the first
         chunk, further chunks are new messages; ``_keep_typing`` is paused meanwhile."""
         thread_id = self._resolve_thread_id(reply_to, metadata, chat_id=chat_id)
+        if self._invalid_group_reply(chat_id, thread_id, metadata):
+            return SendResult(success=False, error="missing or invalid Google Chat group thread")
         self.pause_typing_for_chat(chat_id)
         try:
             # Format BEFORE chunking so the size limit applies to the rendered form.
@@ -1099,8 +1103,13 @@ class GoogleChatAdapter(BasePlatformAdapter):
             if not chunks:
                 return SendResult(success=False, error="empty message")
             last_result: Optional[SendResult] = None
-            typing_msg_name = self._typing_messages.pop(chat_id, None)
-            if typing_msg_name == _TYPING_CONSUMED_SENTINEL:
+            # A sibling session may own this chat-scoped typing card. Patching
+            # it would put this reply in the sibling's immutable thread.
+            slot = self._typing_messages.get(chat_id)
+            if slot and slot != _TYPING_CONSUMED_SENTINEL and self._typing_card_threads.get(chat_id) == thread_id:
+                typing_msg_name = self._typing_messages.pop(chat_id)
+                self._typing_card_threads.pop(chat_id, None)
+            else:
                 typing_msg_name = None
             patched_typing = False
             for idx, chunk in enumerate(chunks):
@@ -1125,7 +1134,7 @@ class GoogleChatAdapter(BasePlatformAdapter):
                         if idx == 0 and typing_msg_name:
                             logger.info("[GoogleChat] Typing card disappeared; creating new message")
                             typing_msg_name = None
-                            last_result = await self._create_message(chat_id, body)
+                            last_result = await self._create_message(chat_id, _thread_body(chunk, thread_id))
                             continue
                         logger.info("[GoogleChat] send target 404; skipping")
                         return SendResult(success=False, error="target not found")
@@ -1138,8 +1147,9 @@ class GoogleChatAdapter(BasePlatformAdapter):
                 return SendResult(success=False, error="empty message")
             # Sentinel keeps a trailing _keep_typing tick from posting a fresh marker that
             # stop_typing would then delete and tombstone. Cleared in on_processing_complete.
-            if patched_typing:
+            if patched_typing and chat_id not in self._typing_messages:
                 self._typing_messages[chat_id] = _TYPING_CONSUMED_SENTINEL
+                self._typing_card_threads[chat_id] = thread_id
             return last_result
         finally:
             self.resume_typing_for_chat(chat_id)
@@ -1147,6 +1157,8 @@ class GoogleChatAdapter(BasePlatformAdapter):
     async def send_card(self, chat_id: str, card: dict[str, Any], metadata: Optional[dict[str, Any]] = None) -> SendResult:
         body: dict[str, Any] = {"cardsV2": [card]}
         thread_id = self._resolve_thread_id(None, metadata, chat_id=chat_id)
+        if self._invalid_group_reply(chat_id, thread_id, metadata):
+            return SendResult(success=False, error="missing or invalid Google Chat group thread")
         if thread_id:
             body["thread"] = {"name": thread_id}
         try:
@@ -1260,6 +1272,14 @@ class GoogleChatAdapter(BasePlatformAdapter):
         """
         return _format_message(content)
 
+    @staticmethod
+    def _invalid_group_reply(chat_id: str, thread_id: Optional[str], metadata: Any) -> bool:
+        return (
+            isinstance(metadata, dict)
+            and metadata.get("google_chat_source_type") == "group"
+            and not (thread_id and thread_id.startswith(f"{chat_id}/threads/"))
+        )
+
     def _resolve_thread_id(self, reply_to: Optional[str], metadata: Optional[dict[str, Any]],
                            chat_id: Optional[str] = None) -> Optional[str]:
         """Thread to reply under, or None: ``metadata['thread_id']`` → ``thread_name`` /
@@ -1337,6 +1357,8 @@ class GoogleChatAdapter(BasePlatformAdapter):
                 await asyncio.wait_for(self._typing_card_inflight[chat_id].wait(), timeout=5.0)
             return
         thread_id = self._resolve_thread_id(reply_to=None, metadata=metadata, chat_id=chat_id)
+        if self._invalid_group_reply(chat_id, thread_id, metadata):
+            return
         body = _thread_body(getattr(self.config, "typing_status_text", None) or t("platform.google_chat.typing.thinking"), thread_id)
         self._typing_card_inflight[chat_id] = completed = asyncio.Event()
 
@@ -1346,6 +1368,7 @@ class GoogleChatAdapter(BasePlatformAdapter):
                 if result.success and result.message_id:
                     if chat_id not in self._typing_messages:
                         self._typing_messages[chat_id] = result.message_id
+                        self._typing_card_threads[chat_id] = thread_id
                     else:
                         # send() or another create claimed the slot first: orphan;
                         # on_processing_complete cleans it up.
@@ -1365,6 +1388,7 @@ class GoogleChatAdapter(BasePlatformAdapter):
         stranded cards are reaped by ``on_processing_complete``."""
         if self._typing_messages.get(chat_id) == _TYPING_CONSUMED_SENTINEL:
             self._typing_messages.pop(chat_id, None)
+            self._typing_card_threads.pop(chat_id, None)
 
     async def _patch_quietly(self, message_name: str, text: str, log_msg: str, *log_args: Any) -> None:
         try:
@@ -1380,7 +1404,16 @@ class GoogleChatAdapter(BasePlatformAdapter):
             return
         chat_id = event.source.chat_id
         try:
-            current = self._typing_messages.pop(chat_id, None)
+            current = self._typing_messages.get(chat_id)
+            our_thread = getattr(event.source, "thread_id", None)
+            if (
+                current is None
+                or self._typing_card_threads.get(chat_id) == our_thread
+            ):
+                current = self._typing_messages.pop(chat_id, None)
+                self._typing_card_threads.pop(chat_id, None)
+            else:
+                current = None
             if current and current != _TYPING_CONSUMED_SENTINEL:
                 label = t("platform.google_chat.typing.interrupted" if outcome == ProcessingOutcome.CANCELLED
                           else "platform.google_chat.typing.no_reply")
@@ -1391,17 +1424,24 @@ class GoogleChatAdapter(BasePlatformAdapter):
             logger.debug("[GoogleChat] cleanup in on_processing_complete failed", exc_info=True)
 
     # -- attachments ---------------------------------------------------------
-    async def _consume_typing_card_with_text(self, chat_id: str, text: str) -> Optional[SendResult]:
+    async def _consume_typing_card_with_text(
+        self, chat_id: str, text: str, *, thread_id: Optional[str] = None,
+    ) -> Optional[SendResult]:
         """Patch the tracked typing card with ``text`` (no tombstone); None when there is no
         real card (caller creates a message) — the SENTINEL stays so ``_keep_typing`` doesn't
         post a fresh card during a subsequent attachment send. Raises transient HttpErrors."""
         current = self._typing_messages.get(chat_id)
         if not current or current == _TYPING_CONSUMED_SENTINEL:
             return None
+        if self._typing_card_threads.get(chat_id) != thread_id:
+            return None
         self._typing_messages.pop(chat_id, None)
+        self._typing_card_threads.pop(chat_id, None)
         try:
             result = await self._patch_message(current, {"text": text})
-            self._typing_messages[chat_id] = _TYPING_CONSUMED_SENTINEL
+            if chat_id not in self._typing_messages:
+                self._typing_messages[chat_id] = _TYPING_CONSUMED_SENTINEL
+                self._typing_card_threads[chat_id] = thread_id
             return result
         except HttpError as exc:
             if _http_status(exc) == 404:
@@ -1414,9 +1454,13 @@ class GoogleChatAdapter(BasePlatformAdapter):
     ) -> SendResult:
         """Send an inline image via URL (no upload); patches the typing card when tracked."""
         thread_id = self._resolve_thread_id(reply_to, metadata, chat_id=chat_id)
+        if self._invalid_group_reply(chat_id, thread_id, metadata):
+            return SendResult(success=False, error="missing or invalid Google Chat group thread")
         text = "\n".join(([caption] if caption else []) + [image_url])
         try:
-            patched = await self._consume_typing_card_with_text(chat_id, text)
+            patched = await self._consume_typing_card_with_text(
+                chat_id, text, thread_id=thread_id,
+            )
             if patched is not None:
                 return patched
             return await self._create_message(chat_id, _thread_body(text, thread_id))
@@ -1427,9 +1471,15 @@ class GoogleChatAdapter(BasePlatformAdapter):
         self, chat_id: str, path: str, caption: Optional[str], reply_to: Optional[str], kwargs: dict[str, Any],
         mime_hint: Optional[str], override_filename: Optional[str] = None,
     ) -> SendResult:
-        thread_id = self._resolve_thread_id(reply_to, kwargs.get("metadata"), chat_id=chat_id)
+        metadata = kwargs.get("metadata") or {}
+        thread_id = self._resolve_thread_id(reply_to, metadata, chat_id=chat_id)
+        if self._invalid_group_reply(chat_id, thread_id, metadata):
+            return SendResult(success=False, error="missing or invalid Google Chat group thread")
+        source_type = metadata.get("google_chat_source_type")
         return await self._send_file(
-            chat_id, path, caption, mime_hint=mime_hint, thread_id=thread_id, override_filename=override_filename)
+            chat_id, path, caption, mime_hint=mime_hint, thread_id=thread_id, override_filename=override_filename,
+            sender_email=metadata.get("google_chat_sender_email"),
+            allow_legacy=source_type != "group" and (source_type == "dm" or chat_id in self._last_sender_by_chat))
 
     async def send_image_file(self, chat_id: str, image_path: str, caption: Optional[str] = None,
                               reply_to: Optional[str] = None, **kwargs: Any) -> SendResult:
@@ -1526,6 +1576,7 @@ class GoogleChatAdapter(BasePlatformAdapter):
     async def _send_file(
         self, chat_id: str, path: str, caption: Optional[str], mime_hint: Optional[str],
         thread_id: Optional[str] = None, override_filename: Optional[str] = None,
+        *, sender_email: Optional[str] = None, allow_legacy: bool = True,
     ) -> SendResult:
         """Native attachment: user-authed ``media.upload`` then ``messages.create`` with the
         latest inbound sender's token (legacy token as fallback; text notice when neither).
@@ -1535,11 +1586,15 @@ class GoogleChatAdapter(BasePlatformAdapter):
             return SendResult(success=False, error=f"file not found: {path}")
         filename = override_filename or os.path.basename(path) or "upload.bin"
         mime = mime_hint or "application/octet-stream"
-        chat_api, identity = await self._acquire_user_chat_api(self._last_sender_by_chat.get(chat_id))
+        if allow_legacy:
+            chat_api, identity = await self._acquire_user_chat_api(sender_email or self._last_sender_by_chat.get(chat_id))
+        else:
+            chat_api = await self._load_per_user_chat_api(sender_email) if sender_email else None
+            identity = sender_email if chat_api is not None else None
         if chat_api is None:
             return await self._post_attachment_fallback(chat_id, path, filename, caption, thread_id)
         try:
-            await self._consume_typing_card_with_text(chat_id, caption or " ")
+            await self._consume_typing_card_with_text(chat_id, caption or " ", thread_id=thread_id)
         except Exception as exc:
             logger.debug("[GoogleChat] _send_file pre-patch typing-card failed", exc_info=not _proxy_error(exc))
 
