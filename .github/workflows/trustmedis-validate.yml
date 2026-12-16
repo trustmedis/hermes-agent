@@ -35,9 +35,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Build stock Dockerfile
-        run: docker build --platform "linux/${{ matrix.arch }}" -t hermes-validation "${GITHUB_WORKSPACE}"
-      - name: Check image architecture and CLI
+      - name: Stamp the checked-out revision
         run: |
+          python3 scripts/write_install_stamp.py --output install-stamp.json \
+            --commit "$(git rev-parse HEAD)" --source ci \
+            --distribution docker --update-mechanism external
+      - name: Build stock Dockerfile
+        run: |
+          docker build --platform "linux/${{ matrix.arch }}" \
+            --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" \
+            -t hermes-validation "${GITHUB_WORKSPACE}"
+      - name: Check image architecture, revision and CLI
+        run: |
+          expected="$(git rev-parse HEAD)"
           test "$(docker image inspect --format '{{.Architecture}}' hermes-validation)" = "${{ matrix.arch }}"
+          test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' hermes-validation)" = "$expected"
+          docker run --rm --network=none --entrypoint /bin/cat hermes-validation /etc/hermes/image-provenance.json \
+            | python3 -c 'import json,sys; sys.exit(json.load(sys.stdin).get("revision") != sys.argv[1])' "$expected"
           docker run --rm --network=none hermes-validation --version
